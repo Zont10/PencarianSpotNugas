@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { ApiError, sendJson, errorBody, success, readBody } = require('./http');
 const { signJwt, verifyJwt, verifyPassword, hashPassword, DUMMY_HASH } = require('./auth');
-const { tx } = require('./db');
+const { wrapDb } = require('./db');
 
 const NOISE = ['Hening', 'Sedang', 'Ramai'];
 const STATUS = ['PENDING', 'APPROVED', 'REJECTED', 'REVISION_NEEDED'];
@@ -18,14 +18,15 @@ const fail422 = (message, fields) => { throw new ApiError(422, 'VALIDATION_ERROR
 const toBool = (cond, fields, k, msg) => { if (!cond) fields[k] = msg; };
 
 function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir = path.join(__dirname, '..', 'uploads'), log = false }) {
+  const q = wrapDb(db);
   const loginFails = new Map(); // rate limit login sederhana (in-memory)
 
   // ---------- util ----------
-  function authenticate(req) {
+  async function authenticate(req) {
     const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '');
     const payload = m && verifyJwt(m[1], jwtSecret);
     if (!payload) throw new ApiError(401, 'UNAUTHORIZED', 'Sesi tidak valid atau telah berakhir. Silakan masuk kembali.');
-    const u = db.prepare('SELECT id,email,nama,role FROM users WHERE id=?').get(payload.sub);
+    const u = await q.get('SELECT id,email,nama,role FROM users WHERE id=?', payload.sub);
     if (!u) throw new ApiError(401, 'UNAUTHORIZED', 'Sesi tidak valid atau telah berakhir. Silakan masuk kembali.');
     return u; // role diambil dari DB (bukan dari klaim token)
   }
@@ -89,10 +90,10 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     if (Object.keys(f).length) fail422('Pendaftaran belum dapat diproses. Periksa kembali isian Anda.', f);
 
     let user;
-    tx(db, () => {
-      if (db.prepare('SELECT id FROM users WHERE email=?').get(email)) throw new ApiError(409, 'STATE_CONFLICT', 'Email tersebut sudah terdaftar.', { email: 'Gunakan email lain atau masuk ke akun Anda.' });
-      const result = db.prepare('INSERT INTO users(email,nama,password_hash,role) VALUES(?,?,?,?)').run(email, nama, hashPassword(password), 'USER');
-      user = db.prepare('SELECT id,email,nama,role FROM users WHERE id=?').get(result.lastInsertRowid);
+    await q.tx(async (tq) => {
+      if (await tq.get('SELECT id FROM users WHERE email=?', email)) throw new ApiError(409, 'STATE_CONFLICT', 'Email tersebut sudah terdaftar.', { email: 'Gunakan email lain atau masuk ke akun Anda.' });
+      const result = await tq.run('INSERT INTO users(email,nama,password_hash,role) VALUES(?,?,?,?)', email, nama, hashPassword(password), 'USER');
+      user = await tq.get('SELECT id,email,nama,role FROM users WHERE id=?', result.lastInsertRowid);
     });
     sendJson(res, 201, success('Pendaftaran berhasil. Silakan masuk ke akun Anda.', { user }));
   };
@@ -104,7 +105,7 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     if (Object.keys(f).length) fail422('Periksa kembali isian login.', f);
     const email = b.email.trim().toLowerCase(), rk = `${ip}|${email}`, rec = loginFails.get(rk);
     if (rec && rec.n >= 10 && rec.until > Date.now()) throw new ApiError(429, 'TOO_MANY_REQUESTS', 'Terlalu banyak percobaan. Coba lagi beberapa menit lagi.');
-    const u = db.prepare('SELECT * FROM users WHERE email=?').get(email);
+    const u = await q.get('SELECT * FROM users WHERE email=?', email);
     const okPw = verifyPassword(b.password, u ? u.password_hash : DUMMY_HASH);
     if (!u || !okPw) {
       const n = (rec && rec.until > Date.now() ? rec.n : 0) + 1; loginFails.set(rk, { n, until: Date.now() + 15 * 60e3 });
@@ -115,76 +116,76 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     sendJson(res, 200, success('Login berhasil.', { token, token_type: 'Bearer', expires_in: jwtTtl, user: { id: u.id, email: u.email, nama: u.nama, role: u.role } }));
   };
 
-  const listTempat = ({ res, query: q }) => {
+  const listTempat = async ({ res, query: queryParams }) => {
     const f = {}, where = [], args = [];
-    const { page, limit } = paging(q, f, 20);
-    if (!blank(q.q)) {
-      const s = String(q.q).trim();
+    const { page, limit } = paging(queryParams, f, 20);
+    if (!blank(queryParams.q)) {
+      const s = String(queryParams.q).trim();
       if (s.length < 2 || s.length > 60) f.q = 'Panjang pencarian 2–60 karakter';
       else { where.push("(nama_tempat LIKE ? ESCAPE '\\' OR alamat LIKE ? ESCAPE '\\')"); args.push(like(s), like(s)); }
     }
-    if (!blank(q.colokan_min)) {
-      if (!isInt(q.colokan_min) || +q.colokan_min < 0 || +q.colokan_min > 100) f.colokan_min = 'Harus bilangan bulat 0–100';
-      else { where.push('colokan_min >= ?'); args.push(+q.colokan_min); }
+    if (!blank(queryParams.colokan_min)) {
+      if (!isInt(queryParams.colokan_min) || +queryParams.colokan_min < 0 || +queryParams.colokan_min > 100) f.colokan_min = 'Harus bilangan bulat 0–100';
+      else { where.push('colokan_min >= ?'); args.push(+queryParams.colokan_min); }
     }
-    if (!blank(q.noise)) {
-      const vals = String(q.noise).split(',').map((x) => x.trim());
+    if (!blank(queryParams.noise)) {
+      const vals = String(queryParams.noise).split(',').map((x) => x.trim());
       if (vals.some((v) => !NOISE.includes(v))) f.noise = 'Pilih: Hening, Sedang, Ramai';
       else { where.push(`noise_level IN (${vals.map(() => '?').join(',')})`); args.push(...vals); }
     }
-    if (!blank(q.wifi)) {
-      if (!['true', 'false', '1', '0'].includes(String(q.wifi).toLowerCase())) f.wifi = 'Pilih: true atau false';
-      else { where.push('wifi = ?'); args.push(['true', '1'].includes(String(q.wifi).toLowerCase()) ? 1 : 0); }
+    if (!blank(queryParams.wifi)) {
+      if (!['true', 'false', '1', '0'].includes(String(queryParams.wifi).toLowerCase())) f.wifi = 'Pilih: true atau false';
+      else { where.push('wifi = ?'); args.push(['true', '1'].includes(String(queryParams.wifi).toLowerCase()) ? 1 : 0); }
     }
-    if (!blank(q.fasilitas)) {
-      const vals = String(q.fasilitas).split(',').map((x) => x.trim());
+    if (!blank(queryParams.fasilitas)) {
+      const vals = String(queryParams.fasilitas).split(',').map((x) => x.trim());
       if (vals.some((v) => !OTHER_FACILITIES.includes(v)) || new Set(vals).size !== vals.length) f.fasilitas = 'Pilih fasilitas yang tersedia dan tidak berulang';
       else for (const value of vals) { where.push('fasilitas_lainnya LIKE ?'); args.push(`%${JSON.stringify(value)}%`); }
     }
     const SORTS = { diperbarui_pada: 'diperbarui_pada', colokan_min: 'colokan_min', nama_tempat: 'nama_tempat', nama: 'nama_tempat' };
     let sortCol = 'diperbarui_pada';
-    if (!blank(q.sort)) { if (!Object.hasOwn(SORTS, q.sort)) f.sort = 'Pilih: diperbarui_pada, colokan_min, nama_tempat'; else sortCol = SORTS[q.sort]; }
-    const dir = dirOf(q, f, sortCol === 'nama_tempat' ? 'asc' : 'desc');
+    if (!blank(queryParams.sort)) { if (!Object.hasOwn(SORTS, queryParams.sort)) f.sort = 'Pilih: diperbarui_pada, colokan_min, nama_tempat'; else sortCol = SORTS[queryParams.sort]; }
+    const dir = dirOf(queryParams, f, sortCol === 'nama_tempat' ? 'asc' : 'desc');
     if (Object.keys(f).length) fail422('Periksa filter Anda.', f);
     const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const total = db.prepare(`SELECT COUNT(*) c FROM tempat ${w}`).get(...args).c;
-    const rows = db.prepare(`SELECT id,nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,diperbarui_pada FROM tempat ${w}
-      ORDER BY ${sortCol} ${dir}, id ${dir} LIMIT ? OFFSET ?`).all(...args, limit, (page - 1) * limit)
+    const total = Number((await q.get(`SELECT COUNT(*) c FROM tempat ${w}`, ...args)).c);
+    const rows = (await q.all(`SELECT id,nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,diperbarui_pada FROM tempat ${w}
+      ORDER BY ${sortCol} ${dir}, id ${dir} LIMIT ? OFFSET ?`, ...args, limit, (page - 1) * limit))
       .map((row) => ({ ...row, fasilitas_inklusif: parseInclusive(row.fasilitas_inklusif), wifi: row.wifi === null ? null : Boolean(row.wifi), fasilitas_lainnya: parseFacilities(row.fasilitas_lainnya) }));
     sendJson(res, 200, success(total ? 'Berhasil mengambil daftar tempat.' : 'Belum ada tempat yang cocok', rows, meta(page, limit, total)));
   };
 
-  const getTempat = ({ res, params }) => {
-    const r = db.prepare('SELECT id,nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,diperbarui_pada FROM tempat WHERE id=?').get(+params[0]);
+  const getTempat = async ({ res, params }) => {
+    const r = await q.get('SELECT id,nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,diperbarui_pada FROM tempat WHERE id=?', +params[0]);
     if (!r) throw new ApiError(404, 'NOT_FOUND', 'Tempat tidak ditemukan.');
     sendJson(res, 200, success('Berhasil mengambil detail tempat.', { ...r, fasilitas_inklusif: parseInclusive(r.fasilitas_inklusif), wifi: r.wifi === null ? null : Boolean(r.wifi), fasilitas_lainnya: parseFacilities(r.fasilitas_lainnya) }));
   };
 
-  const listUlasan = ({ res, params, query: q }) => {
+  const listUlasan = async ({ res, params, query: queryParams }) => {
     const tempatId = Number(params[0]), fields = {};
-    if (!Number.isSafeInteger(tempatId) || tempatId < 1 || !db.prepare('SELECT id FROM tempat WHERE id=?').get(tempatId)) {
+    if (!Number.isSafeInteger(tempatId) || tempatId < 1 || !(await q.get('SELECT id FROM tempat WHERE id=?', tempatId))) {
       throw new ApiError(404, 'NOT_FOUND', 'Tempat tidak ditemukan.');
     }
-    const { page, limit } = paging(q, fields, 10);
+    const { page, limit } = paging(queryParams, fields, 10);
     if (Object.keys(fields).length) fail422('Periksa parameter ulasan.', fields);
-    const total = db.prepare('SELECT COUNT(*) AS count FROM ulasan WHERE tempat_id=?').get(tempatId).count;
-    const average = db.prepare('SELECT AVG(rating) AS average FROM ulasan WHERE tempat_id=?').get(tempatId).average;
-    const rows = db.prepare(`SELECT r.id,r.rating,r.komentar,r.dibuat_pada,r.diperbarui_pada,u.nama AS nama_pengguna
+    const total = Number((await q.get('SELECT COUNT(*) AS count FROM ulasan WHERE tempat_id=?', tempatId)).count);
+    const average = (await q.get('SELECT AVG(rating) AS average FROM ulasan WHERE tempat_id=?', tempatId)).average;
+    const rows = await q.all(`SELECT r.id,r.rating,r.komentar,r.dibuat_pada,r.diperbarui_pada,u.nama AS nama_pengguna
       FROM ulasan r JOIN users u ON u.id=r.user_id WHERE r.tempat_id=?
-      ORDER BY r.diperbarui_pada DESC,r.id DESC LIMIT ? OFFSET ?`).all(tempatId, limit, (page - 1) * limit);
+      ORDER BY r.diperbarui_pada DESC,r.id DESC LIMIT ? OFFSET ?`, tempatId, limit, (page - 1) * limit);
     sendJson(res, 200, success('Berhasil mengambil ulasan tempat.', {
-      ringkasan: { rata_rata: average === null ? null : Math.round(average * 10) / 10, total },
+      ringkasan: { rata_rata: average === null ? null : Math.round(Number(average) * 10) / 10, total },
       ulasan: rows.map(reviewOut),
     }, meta(page, limit, total)));
   };
 
-  const getUlasanSaya = ({ res, params, user }) => {
+  const getUlasanSaya = async ({ res, params, user }) => {
     const tempatId = Number(params[0]);
-    if (!Number.isSafeInteger(tempatId) || tempatId < 1 || !db.prepare('SELECT id FROM tempat WHERE id=?').get(tempatId)) {
+    if (!Number.isSafeInteger(tempatId) || tempatId < 1 || !(await q.get('SELECT id FROM tempat WHERE id=?', tempatId))) {
       throw new ApiError(404, 'NOT_FOUND', 'Tempat tidak ditemukan.');
     }
-    const row = db.prepare(`SELECT r.id,r.rating,r.komentar,r.dibuat_pada,r.diperbarui_pada,u.nama AS nama_pengguna
-      FROM ulasan r JOIN users u ON u.id=r.user_id WHERE r.tempat_id=? AND r.user_id=?`).get(tempatId, user.id);
+    const row = await q.get(`SELECT r.id,r.rating,r.komentar,r.dibuat_pada,r.diperbarui_pada,u.nama AS nama_pengguna
+      FROM ulasan r JOIN users u ON u.id=r.user_id WHERE r.tempat_id=? AND r.user_id=?`, tempatId, user.id);
     sendJson(res, 200, success(row ? 'Ulasan Anda ditemukan.' : 'Anda belum mengulas tempat ini.', row ? reviewOut(row) : null));
   };
 
@@ -199,16 +200,16 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     else komentar = body.komentar.trim();
     if (Object.keys(fields).length) fail422('Ulasan belum dapat disimpan. Periksa kembali isian Anda.', fields);
 
-    const saved = tx(db, () => {
-      if (!db.prepare('SELECT id FROM tempat WHERE id=?').get(tempatId)) throw new ApiError(404, 'NOT_FOUND', 'Tempat tidak ditemukan.');
+    const saved = await q.tx(async (tq) => {
+      if (!(await tq.get('SELECT id FROM tempat WHERE id=?', tempatId))) throw new ApiError(404, 'NOT_FOUND', 'Tempat tidak ditemukan.');
       const now = new Date().toISOString();
-      db.prepare(`INSERT INTO ulasan(tempat_id,user_id,rating,komentar,dibuat_pada,diperbarui_pada)
+      await tq.run(`INSERT INTO ulasan(tempat_id,user_id,rating,komentar,dibuat_pada,diperbarui_pada)
         VALUES(?,?,?,?,?,?)
         ON CONFLICT(tempat_id,user_id) DO UPDATE SET
-          rating=excluded.rating,komentar=excluded.komentar,diperbarui_pada=excluded.diperbarui_pada`)
-        .run(tempatId, user.id, body.rating, komentar, now, now);
-      return db.prepare(`SELECT r.id,r.rating,r.komentar,r.dibuat_pada,r.diperbarui_pada,u.nama AS nama_pengguna
-        FROM ulasan r JOIN users u ON u.id=r.user_id WHERE r.tempat_id=? AND r.user_id=?`).get(tempatId, user.id);
+          rating=excluded.rating,komentar=excluded.komentar,diperbarui_pada=excluded.diperbarui_pada`,
+        tempatId, user.id, body.rating, komentar, now, now);
+      return tq.get(`SELECT r.id,r.rating,r.komentar,r.dibuat_pada,r.diperbarui_pada,u.nama AS nama_pengguna
+        FROM ulasan r JOIN users u ON u.id=r.user_id WHERE r.tempat_id=? AND r.user_id=?`, tempatId, user.id);
     });
     sendJson(res, 200, success('Ulasan berhasil disimpan.', reviewOut(saved)));
   };
@@ -273,48 +274,48 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     if (key !== undefined && !/^[A-Za-z0-9_.:-]{8,128}$/.test(key)) fail422('Header Idempotency-Key tidak valid.', { 'Idempotency-Key': 'Gunakan 8–128 karakter (disarankan UUID)' });
     const fp = crypto.createHash('sha256').update(JSON.stringify(p)).digest('hex');
     let rec, replay = false;
-    tx(db, () => {
+    await q.tx(async (tq) => {
       if (key) {
-        const ex = db.prepare('SELECT * FROM idempotency WHERE key=? AND user_id=?').get(key, user.id);
+        const ex = await tq.get('SELECT * FROM idempotency WHERE key=? AND user_id=?', key, user.id);
         if (ex) {
           if (ex.fingerprint !== fp) throw new ApiError(409, 'STATE_CONFLICT', 'Idempotency-Key sudah dipakai untuk data yang berbeda.');
-          rec = db.prepare('SELECT * FROM kontribusi WHERE id=?').get(ex.kontribusi_id); replay = true; return;
+          rec = await tq.get('SELECT * FROM kontribusi WHERE id=?', ex.kontribusi_id); replay = true; return;
         }
       }
       const now = new Date().toISOString();
-      const r = db.prepare(`INSERT INTO kontribusi(nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,status,user_id,dikirim_pada)
-        VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING',?,?)`)
-        .run(p.nama_tempat, p.alamat, p.lat, p.lng, p.colokan_min, p.noise_level, p.fasilitas_inklusif, p.wifi, p.fasilitas_lainnya, p.foto_speedtest, user.id, now);
-      rec = db.prepare('SELECT * FROM kontribusi WHERE id=?').get(r.lastInsertRowid);
-      if (key) db.prepare('INSERT INTO idempotency(key,user_id,fingerprint,kontribusi_id,created_at) VALUES(?,?,?,?,?)').run(key, user.id, fp, rec.id, now);
+      const r = await tq.run(`INSERT INTO kontribusi(nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,status,user_id,dikirim_pada)
+        VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING',?,?)`,
+        p.nama_tempat, p.alamat, p.lat, p.lng, p.colokan_min, p.noise_level, p.fasilitas_inklusif, p.wifi, p.fasilitas_lainnya, p.foto_speedtest, user.id, now);
+      rec = await tq.get('SELECT * FROM kontribusi WHERE id=?', r.lastInsertRowid);
+      if (key) await tq.run('INSERT INTO idempotency(key,user_id,fingerprint,kontribusi_id,created_at) VALUES(?,?,?,?,?)', key, user.id, fp, rec.id, now);
     });
     sendJson(res, 201, success('Terima kasih! Kontribusi Anda berhasil dikirim dan sedang menunggu moderasi.', kontribusiOut(rec)),
       replay ? { 'Idempotency-Replayed': 'true' } : {});
   };
 
-  const listKontribusiSaya = ({ res, query: q, user }) => {
+  const listKontribusiSaya = async ({ res, query: queryParams, user }) => {
     const f = {}, where = ['user_id=?', 'deleted_at IS NULL'], args = [user.id];
-    const { page, limit } = paging(q, f, 10);
-    if (!blank(q.status)) {
-      if (!STATUS.includes(q.status)) f.status = `Pilih: ${STATUS.join(', ')}`;
-      else { where.push('status=?'); args.push(q.status); }
+    const { page, limit } = paging(queryParams, f, 10);
+    if (!blank(queryParams.status)) {
+      if (!STATUS.includes(queryParams.status)) f.status = `Pilih: ${STATUS.join(', ')}`;
+      else { where.push('status=?'); args.push(queryParams.status); }
     }
     if (Object.keys(f).length) fail422('Periksa filter status kontribusi Anda.', f);
     const w = `WHERE ${where.join(' AND ')}`;
-    const total = db.prepare(`SELECT COUNT(*) c FROM kontribusi ${w}`).get(...args).c;
-    const rows = db.prepare(`SELECT * FROM kontribusi ${w}
-      ORDER BY dikirim_pada DESC, id DESC LIMIT ? OFFSET ?`).all(...args, limit, (page - 1) * limit);
+    const total = Number((await q.get(`SELECT COUNT(*) c FROM kontribusi ${w}`, ...args)).c);
+    const rows = await q.all(`SELECT * FROM kontribusi ${w}
+      ORDER BY dikirim_pada DESC, id DESC LIMIT ? OFFSET ?`, ...args, limit, (page - 1) * limit);
     sendJson(res, 200, success(total ? 'Berhasil mengambil status kontribusi Anda.' : 'Belum ada kontribusi.', rows.map(kontribusiOut), meta(page, limit, total)));
   };
 
-  const listAntrean = ({ res, query: q }) => {
+  const listAntrean = async ({ res, query: queryParams }) => {
     const f = {}, where = ['k.deleted_at IS NULL'], args = [];
-    const { page, limit } = paging(q, f, 10);
+    const { page, limit } = paging(queryParams, f, 10);
     let status = 'PENDING';
-    const isProcessed = q.status === 'PROCESSED';
-    if (!blank(q.status) && !isProcessed) {
-      if (!STATUS.includes(q.status)) f.status = `Pilih: ${STATUS.join(', ')}`;
-      else status = q.status;
+    const isProcessed = queryParams.status === 'PROCESSED';
+    if (!blank(queryParams.status) && !isProcessed) {
+      if (!STATUS.includes(queryParams.status)) f.status = `Pilih: ${STATUS.join(', ')}`;
+      else status = queryParams.status;
     }
     if (isProcessed) {
       where.push("k.status IN ('APPROVED','REJECTED','REVISION_NEEDED')");
@@ -322,19 +323,19 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
       where.push('k.status = ?');
       args.push(status);
     }
-    if (!blank(q.q)) {
-      const s = String(q.q).trim();
+    if (!blank(queryParams.q)) {
+      const s = String(queryParams.q).trim();
       if (s.length < 2 || s.length > 60) f.q = 'Panjang pencarian 2–60 karakter';
       else { where.push("(k.nama_tempat LIKE ? ESCAPE '\\' OR u.nama LIKE ? ESCAPE '\\')"); args.push(like(s), like(s)); }
     }
-    const dir = dirOf(q, f, isProcessed ? 'desc' : 'asc');
-    if (!blank(q.sort) && q.sort !== 'dikirim_pada') f.sort = 'Pilih: dikirim_pada';
+    const dir = dirOf(queryParams, f, isProcessed ? 'desc' : 'asc');
+    if (!blank(queryParams.sort) && queryParams.sort !== 'dikirim_pada') f.sort = 'Pilih: dikirim_pada';
     if (Object.keys(f).length) fail422('Periksa parameter antrean.', f);
     const w = where.join(' AND ');
-    const total = db.prepare(`SELECT COUNT(*) c FROM kontribusi k JOIN users u ON u.id=k.user_id WHERE ${w}`).get(...args).c;
+    const total = Number((await q.get(`SELECT COUNT(*) c FROM kontribusi k JOIN users u ON u.id=k.user_id WHERE ${w}`, ...args)).c);
     const orderExpr = isProcessed ? `k.diproses_pada ${dir}, k.id ${dir}` : `k.dikirim_pada ${dir}, k.id ${dir}`;
-    const rows = db.prepare(`SELECT k.*, u.nama AS kontributor, a.nama AS diproses_oleh_nama FROM kontribusi k JOIN users u ON u.id=k.user_id LEFT JOIN users a ON a.id=k.diproses_oleh WHERE ${w}
-      ORDER BY ${orderExpr} LIMIT ? OFFSET ?`).all(...args, limit, (page - 1) * limit);
+    const rows = await q.all(`SELECT k.*, u.nama AS kontributor, a.nama AS diproses_oleh_nama FROM kontribusi k JOIN users u ON u.id=k.user_id LEFT JOIN users a ON a.id=k.diproses_oleh WHERE ${w}
+      ORDER BY ${orderExpr} LIMIT ? OFFSET ?`, ...args, limit, (page - 1) * limit);
     sendJson(res, 200, success('Berhasil mengambil antrean kontribusi.', rows.map((r) => ({ ...kontribusiOut(r), kontributor: r.kontributor, diproses_oleh_nama: r.diproses_oleh_nama ?? null })), meta(page, limit, total)));
   };
 
@@ -346,19 +347,19 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     if (!blank(b.catatan_admin)) { if (typeof b.catatan_admin !== 'string' || b.catatan_admin.trim().length > 500) f.catatan_admin = 'Maksimal 500 karakter'; else catatan = b.catatan_admin.trim(); }
     if (b.status === 'REJECTED' && !catatan && !f.catatan_admin) f.catatan_admin = 'Isi alasan penolakan';
     if (Object.keys(f).length) fail422('Perubahan status belum diproses. Periksa isian Anda.', f);
-    const out = tx(db, () => {
-      const cur = db.prepare('SELECT * FROM kontribusi WHERE id=? AND deleted_at IS NULL').get(id);
+    const out = await q.tx(async (tq) => {
+      const cur = await tq.get('SELECT * FROM kontribusi WHERE id=? AND deleted_at IS NULL', id);
       if (!cur) throw new ApiError(404, 'NOT_FOUND', 'Kontribusi tidak ditemukan.');
       if (cur.status !== 'PENDING') throw new ApiError(409, 'STATE_CONFLICT', `Status kontribusi sudah diubah (saat ini ${cur.status}). Muat ulang antrean.`);
       if (b.status === 'PENDING') throw new ApiError(409, 'STATE_CONFLICT', 'Transisi status ke PENDING tidak diizinkan.');
       const now = new Date().toISOString();
-      const r = db.prepare(`UPDATE kontribusi SET status=?, catatan_admin=?, diproses_oleh=?, diproses_pada=? WHERE id=? AND status='PENDING'`)
-        .run(b.status, catatan, user.id, now, id);
+      const r = await tq.run(`UPDATE kontribusi SET status=?, catatan_admin=?, diproses_oleh=?, diproses_pada=? WHERE id=? AND status='PENDING'`,
+        b.status, catatan, user.id, now, id);
       if (r.changes !== 1) throw new ApiError(409, 'STATE_CONFLICT', 'Status kontribusi sudah diubah oleh admin lain.');
       if (b.status === 'APPROVED') // BR-01: tampil publik hanya setelah Terverifikasi
-        db.prepare('INSERT INTO tempat(nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,kontribusi_id,diperbarui_pada) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-          .run(cur.nama_tempat, cur.alamat, cur.lat, cur.lng, cur.colokan_min, cur.noise_level, cur.fasilitas_inklusif, cur.wifi, cur.fasilitas_lainnya, cur.foto_speedtest, cur.id, now);
-      return db.prepare('SELECT * FROM kontribusi WHERE id=?').get(id);
+        await tq.run('INSERT INTO tempat(nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,foto_speedtest,kontribusi_id,diperbarui_pada) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+          cur.nama_tempat, cur.alamat, cur.lat, cur.lng, cur.colokan_min, cur.noise_level, cur.fasilitas_inklusif, cur.wifi, cur.fasilitas_lainnya, cur.foto_speedtest, cur.id, now);
+      return tq.get('SELECT * FROM kontribusi WHERE id=?', id);
     });
     const msg = { APPROVED: 'Kontribusi disetujui — kini tampil di publik.', REJECTED: 'Kontribusi ditolak.', REVISION_NEEDED: 'Kontribusi dikembalikan untuk revisi.' }[b.status];
     sendJson(res, 200, success(msg, { ...kontribusiOut(out), diproses_pada: out.diproses_pada }));
@@ -431,7 +432,7 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
       if (!hit) { res.setHeader('Allow', matches.map((x) => x.r.method).join(', ')); throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method tidak diizinkan untuk endpoint ini.'); }
       const ctx = { req, res, query: q, params: hit.m.slice(1), ip: req.socket.remoteAddress || '-' };
       if (hit.r.auth) { // 401 -> 403 diperiksa SEBELUM body dibaca/divalidasi
-        ctx.user = authenticate(req);
+        ctx.user = await authenticate(req);
         if (hit.r.auth === 'ADMIN' && ctx.user.role !== 'ADMIN') throw new ApiError(403, 'FORBIDDEN', 'Anda tidak punya izin untuk aksi ini.');
       }
       await hit.r.fn(ctx);

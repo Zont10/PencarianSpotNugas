@@ -3,10 +3,7 @@ const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs'), path = require('node:path');
 const { hashPassword } = require('./auth');
 
-function openDb(file) {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, nama TEXT NOT NULL,
     password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('USER','ADMIN')));
@@ -32,7 +29,13 @@ function openDb(file) {
     rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5), komentar TEXT NOT NULL,
     dibuat_pada TEXT NOT NULL, diperbarui_pada TEXT NOT NULL,
     UNIQUE(tempat_id, user_id));
-  CREATE INDEX IF NOT EXISTS ix_ulasan_tempat ON ulasan(tempat_id, diperbarui_pada DESC, id DESC);`);
+  CREATE INDEX IF NOT EXISTS ix_ulasan_tempat ON ulasan(tempat_id, diperbarui_pada DESC, id DESC);
+`;
+
+function openDb(file) {
+  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;\n${SCHEMA_SQL}`);
   // Migrasi ringan untuk database lama yang dibuat sebelum field fasilitas tersedia.
   const additions = {
     tempat: ['fasilitas_inklusif TEXT', 'wifi INTEGER CHECK(wifi IN (0,1))', 'fasilitas_lainnya TEXT', 'foto_speedtest TEXT'],
@@ -47,11 +50,80 @@ function openDb(file) {
   }
   return db;
 }
+
+async function openTursoDb({ url, authToken }) {
+  const { createClient } = require('@libsql/client');
+  const client = createClient({ url, authToken });
+  await client.executeMultiple(`PRAGMA foreign_keys=ON;\n${SCHEMA_SQL}`);
+  return client;
+}
+
+function wrapLibsqlExecutor(exec) {
+  return {
+    get: async (sql, ...args) => {
+      const r = await exec.execute({ sql, args });
+      return r.rows[0];
+    },
+    all: async (sql, ...args) => {
+      const r = await exec.execute({ sql, args });
+      return r.rows;
+    },
+    run: async (sql, ...args) => {
+      const r = await exec.execute({ sql, args });
+      return {
+        lastInsertRowid: r.lastInsertRowid !== undefined ? Number(r.lastInsertRowid) : 0,
+        changes: r.rowsAffected,
+      };
+    },
+  };
+}
+
+function wrapDb(db) {
+  if (typeof db.prepare === 'function') {
+    const syncOps = {
+      get: async (sql, ...args) => db.prepare(sql).get(...args),
+      all: async (sql, ...args) => db.prepare(sql).all(...args),
+      run: async (sql, ...args) => db.prepare(sql).run(...args),
+    };
+    return {
+      ...syncOps,
+      tx: async (fn) => {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const r = await fn(syncOps);
+          db.exec('COMMIT');
+          return r;
+        } catch (e) {
+          db.exec('ROLLBACK');
+          throw e;
+        }
+      },
+    };
+  }
+
+  const base = wrapLibsqlExecutor(db);
+  return {
+    ...base,
+    tx: async (fn) => {
+      const trx = await db.transaction('write');
+      try {
+        const r = await fn(wrapLibsqlExecutor(trx));
+        await trx.commit();
+        return r;
+      } catch (e) {
+        await trx.rollback();
+        throw e;
+      }
+    },
+  };
+}
+
 /** Transaksi atomik; BEGIN IMMEDIATE mengunci tulis sehingga cek-status + update tidak bisa disela request lain. */
 function tx(db, fn) {
   db.exec('BEGIN IMMEDIATE');
   try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
+
 function seed(db, o = {}) {
   if (db.prepare('SELECT COUNT(*) c FROM users').get().c === 0) {
     const ins = db.prepare('INSERT INTO users(email,nama,password_hash,role) VALUES(?,?,?,?)');
@@ -68,4 +140,31 @@ function seed(db, o = {}) {
     ].forEach((r) => ins.run(...r, now));
   }
 }
-module.exports = { openDb, tx, seed };
+
+async function seedAsync(db, o = {}, jogjaSpots = []) {
+  const q = wrapDb(db);
+  const userCount = (await q.get('SELECT COUNT(*) c FROM users')).c;
+  if (Number(userCount) === 0) {
+    if (o.adminEmail && o.adminPassword) {
+      await q.run('INSERT INTO users(email,nama,password_hash,role) VALUES(?,?,?,?)', o.adminEmail.toLowerCase(), 'Admin SNIJ', hashPassword(o.adminPassword), 'ADMIN');
+    }
+    if (o.userEmail && o.userPassword) {
+      await q.run('INSERT INTO users(email,nama,password_hash,role) VALUES(?,?,?,?)', o.userEmail.toLowerCase(), 'Pengguna', hashPassword(o.userPassword), 'USER');
+    }
+  }
+  if (jogjaSpots.length > 0) {
+    const tempatCount = (await q.get('SELECT COUNT(*) c FROM tempat')).c;
+    if (Number(tempatCount) === 0) {
+      const now = new Date().toISOString();
+      for (const row of jogjaSpots) {
+        await q.run(
+          'INSERT INTO tempat(nama_tempat,alamat,lat,lng,colokan_min,noise_level,fasilitas_inklusif,wifi,fasilitas_lainnya,diperbarui_pada) VALUES(?,?,?,?,?,?,?,?,?,?)',
+          ...row,
+          now,
+        );
+      }
+    }
+  }
+}
+
+module.exports = { openDb, openTursoDb, wrapDb, tx, seed, seedAsync };
