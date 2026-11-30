@@ -92,6 +92,7 @@ export interface Contribution {
   dikirim_pada: string;
   diproses_pada?: string | null;
   kontributor?: string;
+  diproses_oleh_nama?: string | null;
 }
 
 export type Toast = {

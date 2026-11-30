@@ -311,21 +311,31 @@ function createApp({ db, jwtSecret, jwtTtl = 28800, corsOrigin = '*', uploadDir 
     const f = {}, where = ['k.deleted_at IS NULL'], args = [];
     const { page, limit } = paging(q, f, 10);
     let status = 'PENDING';
-    if (!blank(q.status)) { if (!STATUS.includes(q.status)) f.status = `Pilih: ${STATUS.join(', ')}`; else status = q.status; }
-    where.push('k.status = ?'); args.push(status);
+    const isProcessed = q.status === 'PROCESSED';
+    if (!blank(q.status) && !isProcessed) {
+      if (!STATUS.includes(q.status)) f.status = `Pilih: ${STATUS.join(', ')}`;
+      else status = q.status;
+    }
+    if (isProcessed) {
+      where.push("k.status IN ('APPROVED','REJECTED','REVISION_NEEDED')");
+    } else {
+      where.push('k.status = ?');
+      args.push(status);
+    }
     if (!blank(q.q)) {
       const s = String(q.q).trim();
       if (s.length < 2 || s.length > 60) f.q = 'Panjang pencarian 2–60 karakter';
       else { where.push("(k.nama_tempat LIKE ? ESCAPE '\\' OR u.nama LIKE ? ESCAPE '\\')"); args.push(like(s), like(s)); }
     }
-    const dir = dirOf(q, f, 'asc');
+    const dir = dirOf(q, f, isProcessed ? 'desc' : 'asc');
     if (!blank(q.sort) && q.sort !== 'dikirim_pada') f.sort = 'Pilih: dikirim_pada';
     if (Object.keys(f).length) fail422('Periksa parameter antrean.', f);
     const w = where.join(' AND ');
     const total = db.prepare(`SELECT COUNT(*) c FROM kontribusi k JOIN users u ON u.id=k.user_id WHERE ${w}`).get(...args).c;
-    const rows = db.prepare(`SELECT k.*, u.nama AS kontributor FROM kontribusi k JOIN users u ON u.id=k.user_id WHERE ${w}
-      ORDER BY k.dikirim_pada ${dir}, k.id ${dir} LIMIT ? OFFSET ?`).all(...args, limit, (page - 1) * limit);
-    sendJson(res, 200, success('Berhasil mengambil antrean kontribusi.', rows.map((r) => ({ ...kontribusiOut(r), kontributor: r.kontributor })), meta(page, limit, total)));
+    const orderExpr = isProcessed ? `k.diproses_pada ${dir}, k.id ${dir}` : `k.dikirim_pada ${dir}, k.id ${dir}`;
+    const rows = db.prepare(`SELECT k.*, u.nama AS kontributor, a.nama AS diproses_oleh_nama FROM kontribusi k JOIN users u ON u.id=k.user_id LEFT JOIN users a ON a.id=k.diproses_oleh WHERE ${w}
+      ORDER BY ${orderExpr} LIMIT ? OFFSET ?`).all(...args, limit, (page - 1) * limit);
+    sendJson(res, 200, success('Berhasil mengambil antrean kontribusi.', rows.map((r) => ({ ...kontribusiOut(r), kontributor: r.kontributor, diproses_oleh_nama: r.diproses_oleh_nama ?? null })), meta(page, limit, total)));
   };
 
   const patchAntrean = async ({ req, res, params, user }) => {

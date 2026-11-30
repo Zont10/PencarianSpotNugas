@@ -129,8 +129,8 @@ export function getMyContributions(status?: Contribution['status']) {
   return request<Contribution[]>(`/kontribusi/saya?${query.toString()}`);
 }
 
-export function getQueue() {
-  return request<Contribution[]>('/admin/antrean?limit=100');
+export function getQueue(status: Contribution['status'] | 'PROCESSED' = 'PENDING') {
+  return request<Contribution[]>(`/admin/antrean?status=${status}&limit=100`);
 }
 
 export function updateContribution(id: number, status: Contribution['status'], catatan_admin?: string) {
